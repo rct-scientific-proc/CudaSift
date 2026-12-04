@@ -149,6 +149,9 @@ For benchmarking across multiple input resolutions:
 ./build/Release/cusift_speed test/img1.png test/img2.png
 ```
 
+Reference figures for one system, from 640×360 to 7680×4320, are under
+[Performance](#performance).
+
 ## Input intensity range
 
 The default options assume grayscale float32 images with intensities in
@@ -354,7 +357,133 @@ The peak typically occurs during SIFT extraction (the scale-space pyramid).
 Returned values include all temporary buffers as well as the caller-visible
 keypoint and warped-image allocations. Once a homography is known,
 `cusift_compute_canvas` gives the exact warp output size instead of the 2x
-bound the estimate assumes.
+bound the estimate assumes. Measured peaks are listed under
+[Performance](#memory), together with a correction the pipeline estimate
+needs for larger images.
+
+## Performance
+
+Reference figures from one desktop system. They depend on the GPU, on the
+image content (through the number of keypoints) and on the options, so time
+your own images on your own hardware with `cusift_speed`
+(see [Running the tests](#running-the-tests)).
+
+- **GPU:** NVIDIA GeForce RTX 4070, 12 GB, driver 621.40; it also drove the
+  desktop during the runs.
+- **CPU:** Intel Core i7-12700F, 12 cores / 20 threads.
+- **Software:** Windows 11, CUDA Toolkit 13.5, MSVC 19.51.
+- **Library:** cusift 3.0.0, Release build with the default CMake options, as
+  a shared library.
+
+**Images.** Image 1 is a 7680×4320 window, at native resolution, of NASA's
+public-domain
+[Blue Marble](https://commons.wikimedia.org/wiki/File:Land_shallow_topo_2048.jpg)
+mosaic (land surface with shaded topography, 21600×10800). Image 2 is the same
+ground seen through a known homography: a 4° rotation, 5 % zoom, a shift of
+about 7 % of the frame and slight perspective. The smaller sizes are
+area-averaged from that 8K pair, so every size holds the detail a sensor of
+that size would record, not an upscaled small image. All images are 8-bit,
+each with its own Gaussian noise of one grey level (standard deviation), and
+are converted to float32 in [0, 1].
+
+**Method.** Each function is called through the C API on images already in
+host memory, with the default options (`max_keypoints` 32768, 5 octaves,
+10 000 RANSAC iterations) and a fixed seed. The time is wall-clock time around
+the call, so it includes the uploads, downloads and allocations the call
+makes. The calls were made from Python through `ctypes`, which adds about a
+microsecond to each, so the figures are those of the compiled library. They
+do not include the work the `cusift_py` wrapper methods do after a call
+returns, such as building a Python object for every keypoint; that was not
+timed. Each figure is the median of 25 to 500 calls (about 3 seconds of calls,
+within those limits), after 3 warm-up calls. Two complete runs differed by
+less than 6 % on every figure, apart from the sub-millisecond CPU warp at
+640×360 (0.45 and 0.63 ms). At every size the returned homography was checked
+against the known one: it places the image corners within 0.7 px of the truth
+up to 2560×1440 and within 2.7 px at the larger sizes.
+
+### Speed
+
+Stages, median milliseconds per call:
+
+| Image size | Megapixels | Keypoints (image 1 / image 2) | `cusift_extract` (one image) | `cusift_match` | `cusift_estimate_homography` | `cusift_warp` (GPU) | `cusift_warp` (CPU) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640×360 | 0.2 | 1346 / 1271 | 1.91 | 0.16 | 0.66 | 1.20 | 0.45 |
+| 1280×720 | 0.9 | 3939 / 3695 | 4.95 | 0.92 | 1.02 | 3.40 | 1.50 |
+| 1920×1080 | 2.1 | 7553 / 7066 | 8.49 | 2.81 | 1.48 | 7.29 | 3.26 |
+| 2560×1440 | 3.7 | 12545 / 11594 | 13.0 | 5.97 | 1.98 | 12.4 | 5.74 |
+| 3840×2160 | 8.3 | 25881 / 24056 | 27.4 | 22.5 | 4.10 | 27.4 | 12.9 |
+| 5120×2880 | 14.7 | 32768 / 32768 | 43.3 | 36.8 | 5.04 | 48.8 | 23.2 |
+| 7680×4320 | 33.2 | 32768 / 32768 | 78.8 | 38.2 | 5.01 | 107 | 54.2 |
+| 1920×1080, bundled pair | 2.1 | 4007 / 4243 | 7.32 | 1.03 | 1.03 | 6.20 | 2.38 |
+
+Pipelines, median milliseconds per call:
+
+| Image size | `cusift_align` | `cusift_align_and_warp` | `cusift_align_and_warp_to_device` | Pairs per second (`cusift_align`) |
+| --- | ---: | ---: | ---: | ---: |
+| 640×360 | 4.45 | 6.63 | 6.06 | 224 |
+| 1280×720 | 11.2 | 14.3 | 11.8 | 89 |
+| 1920×1080 | 19.9 | 26.4 | 21.2 | 50 |
+| 2560×1440 | 33.0 | 44.2 | 33.7 | 30 |
+| 3840×2160 | 79.7 | 110 | 84.4 | 12.5 |
+| 5120×2880 | 128 | 177 | 134 | 7.8 |
+| 7680×4320 | 178 | 287 | 188 | 5.6 |
+| 1920×1080, bundled pair | 14.6 | 19.6 | 15.4 | 68 |
+
+- From 5120×2880 up, both images reach the default `max_keypoints`.
+  Matching compares every keypoint of one image with every keypoint of the
+  other, so it levels off near 37 ms there, while extraction keeps growing
+  with the pixel count.
+- A pipeline call costs less than its stages called one by one: at 7680×4320,
+  178 ms for `cusift_align` against 201 ms for two extractions, a match and an
+  estimate.
+- `cusift_warp` on the GPU uploads both images and downloads both canvases,
+  and that traffic, not the warp itself, is most of its time: inside the
+  pipeline, where the images are already on the device, the warp adds roughly
+  1 to 10 ms to `cusift_align` when the canvases stay there
+  (`cusift_align_and_warp_to_device`). On this CPU the OpenMP path of
+  `cusift_warp` was about twice as fast as its GPU path at every size.
+- The last row is the repository's own `test/img1.png` and `test/img2.png`,
+  for comparison with a local run.
+
+### Memory
+
+Peak device memory while a call runs, in MiB above the idle level of the
+process. The values were read from NVML, which a second thread polled
+continuously during the call; NVML reports in 2 MiB steps on this system.
+The columns marked "estimate" are what the `cusift_memory_*` functions return
+for the same arguments.
+
+| Image size | `cusift_extract` | `cusift_memory_extract` (estimate) | `cusift_warp` (GPU) | `cusift_align` | `cusift_align_and_warp` | `cusift_memory_pipeline` (estimate) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640×360 | 32 | 48 | 6 | 52 | 54 | 66 |
+| 1280×720 | 72 | 83 | 20 | 94 | 100 | 101 |
+| 1920×1080 | 132 | 140 | 40 | 156 | 174 | 158 |
+| 2560×1440 | 214 | 220 | 72 | 248 | 278 | 238 |
+| 3840×2160 | 450 | 449 | 152 | 498 | 570 | 467 |
+| 5120×2880 | 774 | 768 | 268 | 850 | 980 | 786 |
+| 7680×4320 | 1688 | 1683 | 592 | 1834 | 2148 | 1701 |
+
+- The CUDA context of the process is not in these figures or in any estimate.
+  It held about 140 MiB on this system.
+- `cusift_match` and `cusift_estimate_homography` hold only the keypoint sets:
+  36 MiB and 20 MiB at every size with the default `max_keypoints`, against
+  estimates of 36 and 19 MiB from `cusift_memory_match` and
+  `cusift_memory_homography`. `cusift_align_and_warp_to_device` peaks where
+  `cusift_align_and_warp` does.
+- The warp figures are for the canvas of this image pair, 1.3 times the area
+  of one input. A larger canvas raises them.
+- `cusift_memory_extract` reserves sort space for `max_keypoints` keypoints,
+  so it is above the measured peak while the images yield fewer (up to
+  2560×1440 here). At the larger sizes it is 1 to 6 MiB below the measured
+  peak.
+- `cusift_memory_pipeline` falls short of the measured peak of
+  `cusift_align_and_warp` from 1920×1080 up, and of `cusift_align` from
+  2560×1440 up: 1701 MiB against 2148 MiB for `cusift_align_and_warp` at
+  7680×4320. The pipeline keeps the pyramid buffer and both device images
+  allocated until it returns, so its peak is the pyramid plus both keypoint
+  sets, both images and both canvases, and the estimate does not add those
+  together. Until it does, add `cusift_memory_warp` to it: that sum is above
+  every measured row here, and stays above them with the worst-case canvas.
 
 ## License
 
